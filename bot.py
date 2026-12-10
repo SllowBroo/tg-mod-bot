@@ -8,12 +8,15 @@
 """
 
 import asyncio
+import contextvars
+import heapq
 import json
 import logging
 import os
 import random
 import re
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
@@ -61,10 +64,10 @@ DZO_EMOJI = (
 )
 CURRENCY = "DZO"             # название валюты в текстах
 FARM_COOLDOWN = 4 * 3600     # фарм доступен раз в 4 часа
-FARM_MIN, FARM_MAX = 1, 3    # диапазон выпадения DZO (равные шансы)
+FARM_MIN, FARM_MAX = 1, 5    # диапазон выпадения DZO (равные шансы)
 WITHDRAW_MIN = 1000          # с какого баланса можно вывести DZO (кнопка «ВЫВОД ДЗО» видна всегда)
 TOP_LIMIT = 200              # сколько участников показывает «!топ»
-TOP_CUSTOM_EMOJI_ROWS = 25   # в стольких первых строках топа золотая монета (кастомный эмодзи)
+TOP_CUSTOM_EMOJI_ROWS = TOP_LIMIT   # золотая монета (кастомный эмодзи) в КАЖДОЙ строке топа; сообщения режет top_chunks по лимиту сущностей, а не по числу строк
 # Telegram учитывает не больше 100 сущностей разметки на сообщение (ссылка,
 # жирный, кастомный эмодзи — каждая отдельно). Топ режется на сообщения с запасом.
 TOP_ENTITY_BUDGET = 90
@@ -82,8 +85,9 @@ TRANSFER_FEE = 0.20          # комиссия за перевод — 20%
 MIN_TRANSFER = 10            # минимальная сумма перевода
 MUTE_DURATION = 10 * 60      # мут на 10 минут (покупной — суммируется)
 PENDING_TTL = 15 * 60        # сколько ждём данные после покупки авто-товара
-FISH_USES = 10               # на сколько рыбалок хватает удочки и червей
-FISH_COOLDOWN = 2 * 3600     # после поломки удочки новую можно купить через 2 часа
+AUTODELETE_DELAY = 30        # через сколько секунд удаляются команда участника и ответ бота
+FISH_USES = 3               # на сколько рыбалок хватает удочки и червей
+FISH_COOLDOWN = 3 * 3600     # после поломки удочки новую можно купить через 2 часа
 BUSINESS_DURATION = 7 * 86400   # бизнес покупается на неделю
 AUCTION_DURATION = 3600         # аукцион длится ровно час
 DEFAULT_MIN_BID = 1000          # первоначальный взнос на аукционе
@@ -1189,6 +1193,197 @@ async def emoji_fallback_middleware(make_request, bot, method):
 _EMOJI_FIELDS = ("text", "caption")
 
 
+# ---- Автоудаление команд участников и ответов бота --------------------------
+# Участник (не админ и не владелец) пишет команду бота в группе: через
+# AUTODELETE_DELAY секунд бот удаляет и его сообщение, и свои ответы на него.
+# Так же удаляются ответы бота на нажатие кнопки участником (см. ниже).
+# Команды админов и владельца, рассылка и реклама, заявки на вывод и всё, что
+# бот шлёт не в ответ на команду или кнопку участника (таймеры), не удаляются.
+class _AutoDeleteBox:
+    """ Сообщения бота, отправленные в чат, пока обрабатывается одна команда. """
+    def __init__(self, chat_id: int):
+        self.chat_id = chat_id
+        self.message_ids: list[int] = []
+        # Обработка закончилась: задачи, запущенные из хендлера (таймер аукциона),
+        # наследуют контекст, но сюда больше не пишут.
+        self.closed = False
+
+
+_AUTODELETE_BOX: contextvars.ContextVar = contextvars.ContextVar("autodelete_box", default=None)
+# Методы, которые создают новое сообщение (правки старых сообщений не в счёт).
+_SEND_PREFIXES = ("Send", "Copy", "Forward")
+
+
+class AutoDeleter:
+    """ Одна фоновая задача на все удаления: очередь сроков (heap), а не задача
+        на каждое сообщение. После перезапуска бота несделанные удаления теряются. """
+
+    def __init__(self):
+        self._heap = []
+        self._seq = 0
+        self._task = None
+        self._wake = None
+        self._warned = set()   # (chat_id, вид ошибки): в лог пишется один раз
+
+    def clear(self) -> None:
+        self._heap.clear()
+        self._warned.clear()
+
+    def pending(self) -> int:
+        return len(self._heap)
+
+    def schedule(self, bot, chat_id: int, message_ids, delay=None) -> None:
+        due = time.monotonic() + (AUTODELETE_DELAY if delay is None else delay)
+        for mid in message_ids:
+            self._seq += 1
+            heapq.heappush(self._heap, (due, self._seq, bot, chat_id, mid))
+        self._ensure_worker()
+        self._wake.set()
+
+    def _ensure_worker(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._task is None or self._task.done() or self._task.get_loop() is not loop:
+            self._wake = asyncio.Event()
+            # Пустой контекст: воркер не должен унаследовать «коробку» команды.
+            self._task = contextvars.Context().run(loop.create_task, self._run())
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                while self._heap and self._heap[0][0] <= time.monotonic():
+                    _due, _seq, bot, chat_id, mid = heapq.heappop(self._heap)
+                    await self._delete(bot, chat_id, mid)
+                self._wake.clear()
+                timeout = (self._heap[0][0] - time.monotonic()) if self._heap else None
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    async def _delete(self, bot, chat_id: int, message_id: int) -> None:
+        try:
+            await bot.delete_message(chat_id, message_id)
+        except Exception as e:  # noqa: BLE001 — удаление не должно ронять бота
+            text = str(e).lower()
+            if "not found" in text:
+                kind = "сообщение уже удалено"
+            elif "rights" in text or "can't be deleted" in text or "forbidden" in text:
+                kind = "нет права удалять сообщения"
+            else:
+                kind = "ошибка Telegram"
+            key = (chat_id, kind)
+            if key in self._warned:
+                log.debug("Автоудаление в чате %s: %s (%s)", chat_id, kind, e)
+                return
+            self._warned.add(key)
+            log.warning("Автоудаление в чате %s: %s (%s). Повторы этой ошибки в чате "
+                        "в лог не пишутся", chat_id, kind, e)
+
+
+AUTODELETE = AutoDeleter()
+
+
+async def autodelete_collect_middleware(make_request, bot, method):
+    """ Middleware сессии бота: запоминает сообщения, которые бот отправил в чат
+        во время обработки команды участника (см. autodelete_middleware).
+        Стоит после emoji_fallback_middleware, поэтому видит только удачную
+        попытку отправки. """
+    result = await make_request(bot, method)
+    box = _AUTODELETE_BOX.get()
+    if box is not None and not box.closed and type(method).__name__.startswith(_SEND_PREFIXES):
+        for item in (result if isinstance(result, list) else (result,)):
+            mid = getattr(item, "message_id", None)
+            chat = getattr(item, "chat", None)
+            chat_id = chat.id if chat is not None else getattr(method, "chat_id", None)
+            if isinstance(mid, int) and str(chat_id) == str(box.chat_id):
+                box.message_ids.append(mid)
+    return result
+
+
+def is_autodelete_command(handler) -> bool:
+    """ Хендлер команды (cmd_filter), а не диалог покупки, кнопка или фото рекламы. """
+    filters = getattr(handler, "filters", None) or ()
+    return any(getattr(f.callback, "autodelete", False) for f in filters)
+
+
+async def autodelete_middleware(handler, event: Message, data):
+    """ Внутренний middleware сообщений (вызывается, только когда хендлер найден).
+        Команда участника в группе: через AUTODELETE_DELAY секунд удаляются его
+        сообщение и ответы бота на него. Не трогаем: личку, админов и владельца
+        чата, других ботов, сообщения от имени канала или группы, команды
+        «!реклама ...» / «!рассылка ...» (обычные из них принадлежат первому боту),
+        команды, на которые бот ничего не ответил в чат. """
+    user = event.from_user
+    if (event.chat.type not in ("group", "supergroup") or not user or user.is_bot
+            or event.sender_chat is not None
+            or not is_autodelete_command(data.get("handler"))
+            or (event.text and _AD_ANY_RE.match(event.text))):
+        return await handler(event, data)
+    box = _AutoDeleteBox(event.chat.id)
+    token = _AUTODELETE_BOX.set(box)
+    try:
+        return await handler(event, data)
+    finally:
+        _AUTODELETE_BOX.reset(token)
+        box.closed = True
+        if box.message_ids:
+            await _autodelete_command(data.get("bot") or event.bot, event, box.message_ids)
+
+
+async def _autodelete_command(bot, event: Message, bot_message_ids) -> None:
+    """ Ставит в очередь команду участника и ответы бота, если автор не админ. """
+    try:
+        member = await bot.get_chat_member(event.chat.id, event.from_user.id)
+    except Exception as e:  # noqa: BLE001 — не знаем, кто автор: ничего не удаляем
+        log.debug("Автоудаление: не удалось проверить автора в чате %s: %s", event.chat.id, e)
+        return
+    if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+        return
+    AUTODELETE.schedule(bot, event.chat.id, [event.message_id] + list(bot_message_ids))
+
+
+# Кнопки, ответы бота на которые удаляются. Не входят: вывод (wd:, wda:, wdr:)
+# и товары, которые владелец выдаёт вручную (kind "manual").
+_AUTODELETE_CB_PREFIXES = ("menu:", "sell:", "bizbuy:", "buy:")
+
+
+def is_autodelete_callback(data) -> bool:
+    if not data or not data.startswith(_AUTODELETE_CB_PREFIXES):
+        return False
+    if data.startswith("buy:"):
+        key = data.split(":", 1)[1]
+        return key in GEAR or SHOP_ITEMS.get(key, {}).get("kind") in ("pin", "mute", "tag")
+    return True
+
+
+async def autodelete_callback_middleware(handler, event: CallbackQuery, data):
+    """ Внутренний middleware кнопок: новые сообщения, которые бот отправил в
+        группу, пока обрабатывал нажатие участника, удаляются через
+        AUTODELETE_DELAY секунд. Нажатия админов и владельца чата не трогаем. """
+    msg = event.message
+    if (not msg or msg.chat.type not in ("group", "supergroup")
+            or not is_autodelete_callback(event.data)):
+        return await handler(event, data)
+    box = _AutoDeleteBox(msg.chat.id)
+    token = _AUTODELETE_BOX.set(box)
+    try:
+        return await handler(event, data)
+    finally:
+        _AUTODELETE_BOX.reset(token)
+        box.closed = True
+        if box.message_ids:
+            bot = data.get("bot") or event.bot
+            try:
+                member = await bot.get_chat_member(msg.chat.id, event.from_user.id)
+            except Exception as e:  # noqa: BLE001 — не знаем, кто нажал: ничего не удаляем
+                log.debug("Автоудаление: не удалось проверить автора в чате %s: %s", msg.chat.id, e)
+            else:
+                if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                    AUTODELETE.schedule(bot, msg.chat.id, box.message_ids)
+
+
 def esc(text) -> str:
     return (str(text) if text is not None else "").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -1238,9 +1433,9 @@ def html_entity_count(html: str) -> int:
 
 
 def top_line(i: int, uid: int, bal: int, name=None, username=None, title=None) -> str:
-    """ Строка «!топ». В первых TOP_CUSTOM_EMOJI_ROWS строках сумма с золотой
-        монетой (кастомный эмодзи, как в магазине), дальше с жёлтым 🟡:
-        кастомных эмодзи в одном сообщении Telegram учитывает ограниченно. """
+    """ Строка «!топ». Сумма с золотой монетой (кастомный эмодзи, как в магазине)
+        в каждой строке до TOP_CUSTOM_EMOJI_ROWS; жёлтый 🟡 остаётся только как
+        запасной вариант, если Telegram отклонил кастомный эмодзи. """
     tag = _TOP_MEDALS[i] if i < len(_TOP_MEDALS) else f"{i + 1}."
     disp = esc(name or (f"@{username}" if username else None) or f"id{uid}")
     link = f'<a href="tg://user?id={uid}">{disp}</a>'
@@ -1654,6 +1849,7 @@ def cmd_filter(*words, no_bang=()):
             return bool(pattern.match(text))
         return bool(free and free.match(text.strip()))
 
+    check.autodelete = True   # команда: у участника удаляется через AUTODELETE_DELAY
     return check
 
 
@@ -1916,6 +2112,7 @@ def settings_text(chat_id: int) -> str:
 def build_dispatcher(bot: Bot, cfg: dict) -> tuple[Dispatcher, Broadcaster]:
     dp = Dispatcher()
     bot.session.middleware(emoji_fallback_middleware)
+    bot.session.middleware(autodelete_collect_middleware)
     bc = Broadcaster(bot, cfg)
 
     # Запоминаем каждого, кто пишет в группе (строим карту @ник -> id).
@@ -1932,6 +2129,8 @@ def build_dispatcher(bot: Bot, cfg: dict) -> tuple[Dispatcher, Broadcaster]:
 
     dp.message.outer_middleware(remember_middleware)
     dp.message.outer_middleware(bang_middleware)
+    dp.message.middleware(autodelete_middleware)
+    dp.callback_query.middleware(autodelete_callback_middleware)
 
     # ========================================================================
     #                        ЭКОНОМИКА DZO
